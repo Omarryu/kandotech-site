@@ -265,6 +265,8 @@ function updatePaypalNote(){
   const subtotal = Cart.subtotal();
   if(!note || !rate || !subtotal) return;
   const usd = Math.max(1, subtotal * rate).toFixed(2);
+  const credit = document.getElementById("fxCredit");
+  if(credit) credit.hidden = paymentConfig.paypalRateSource !== "auto";
   note.textContent =
     `You'll be charged about US$${usd} (your ${formatJMD(subtotal)} total converted to US dollars). ` +
     `PayPal may offer to show this in JMD at its own rate plus a conversion fee, so US dollars is usually cheaper. ` +
