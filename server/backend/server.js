@@ -124,6 +124,7 @@ app.get("/__diagnostics", (req, res) => {
       STRIPE_SECRET_KEY: !!process.env.STRIPE_SECRET_KEY,
       PAYPAL_CLIENT_ID: !!process.env.PAYPAL_CLIENT_ID,
       emailEnabled: MAIL_ENABLED,
+      fxRate: (() => { const f = getJmdUsdRate(); return `${f.source}: J$${(1 / f.rate).toFixed(2)} per US$1`; })(),
       paypalMode: process.env.PAYPAL_CLIENT_ID ? (process.env.PAYPAL_ENV === "live" ? "live" : "sandbox") : "off",
       LYNK_ID: !!process.env.LYNK_ID,
     },
@@ -828,7 +829,66 @@ function queueOrderEmail(orderId, event) {
 const PAYPAL_ENABLED = !!(process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_CLIENT_SECRET);
 const PAYPAL_LIVE = process.env.PAYPAL_ENV === "live";
 const PAYPAL_API_BASE = PAYPAL_LIVE ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com";
-const PAYPAL_JMD_USD_RATE = Number(process.env.PAYPAL_JMD_USD_RATE || 0.0064); // update this periodically
+const PAYPAL_JMD_USD_RATE = Number(process.env.PAYPAL_JMD_USD_RATE || 0.0064); // manual / fallback rate
+
+// --------------------------------------------------------------------------
+// Automatic exchange rate. Once the server starts, and then every 12 hours,
+// it fetches the current JMD-per-USD rate from ExchangeRate-API's free "open
+// access" endpoint (daily updates, credit required — shown on checkout) and
+// remembers it on the disk. Safeguards: an implausible number, or a jump of
+// more than 10% from the last good rate, is ignored; if the fetch fails the
+// last good rate is used for up to 48 hours, and after that the manual
+// PAYPAL_JMD_USD_RATE (or 0.0064) takes over. PAYPAL_RATE_AUTO=false turns
+// this off; PAYPAL_RATE_MARGIN_PCT (e.g. 2) adds a cushion to cover the cost
+// of converting your US dollars back to JMD.
+// --------------------------------------------------------------------------
+const FX_AUTO = process.env.PAYPAL_RATE_AUTO !== "false";
+const FX_MARGIN_PCT = Number(process.env.PAYPAL_RATE_MARGIN_PCT || 0) || 0;
+const FX_PATH = path.join(DATA_DIR, "fx-rate.json");
+const FX_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+let fxState = null; // { usdPerJmd, fetchedAt, sourceUpdated }
+try {
+  if (fs.existsSync(FX_PATH)) fxState = readJSON(FX_PATH);
+} catch (e) {
+  fxState = null;
+}
+function fxPlausible(r) {
+  return Number.isFinite(r) && r >= 0.004 && r <= 0.01; // J$100 – J$250 per US$1
+}
+function getJmdUsdRate() {
+  if (FX_AUTO && fxState && fxPlausible(fxState.usdPerJmd) && Date.now() - fxState.fetchedAt < FX_MAX_AGE_MS) {
+    return { rate: Number((fxState.usdPerJmd * (1 + FX_MARGIN_PCT / 100)).toPrecision(6)), source: "auto", updatedAt: fxState.fetchedAt };
+  }
+  return { rate: PAYPAL_JMD_USD_RATE, source: "manual", updatedAt: null };
+}
+async function refreshFxRate() {
+  if (!FX_AUTO) return false;
+  try {
+    const res = await fetch("https://open.er-api.com/v6/latest/USD", { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const rates = data.rates || data.conversion_rates;
+    const jmdPerUsd = Number(rates && rates.JMD);
+    if (data.result !== "success" || !jmdPerUsd) throw new Error("unexpected response");
+    const usdPerJmd = 1 / jmdPerUsd;
+    if (!fxPlausible(usdPerJmd)) throw new Error(`implausible rate J$${jmdPerUsd} per US$1`);
+    if (fxState && Date.now() - fxState.fetchedAt < 7 * 24 * 60 * 60 * 1000 &&
+        Math.abs(usdPerJmd / fxState.usdPerJmd - 1) > 0.1) {
+      throw new Error(`J$${jmdPerUsd} per US$1 is more than 10% away from the last good rate — ignoring it`);
+    }
+    fxState = { usdPerJmd: Number(usdPerJmd.toPrecision(6)), fetchedAt: Date.now(), sourceUpdated: data.time_last_update_utc || null };
+    writeJSON(FX_PATH, fxState);
+    console.log(`FX: J$${jmdPerUsd.toFixed(2)} per US$1 (auto-updated)`);
+    return true;
+  } catch (err) {
+    console.error("FX refresh failed (keeping the previous rate):", err.message);
+    return false;
+  }
+}
+if (FX_AUTO) {
+  refreshFxRate().then((ok) => { if (!ok) setTimeout(refreshFxRate, 60 * 60 * 1000).unref(); });
+  setInterval(refreshFxRate, 12 * 60 * 60 * 1000).unref();
+}
 console.log("PayPal:", PAYPAL_ENABLED ? (PAYPAL_LIVE ? "LIVE mode (real money)" : "SANDBOX mode (test money — set PAYPAL_ENV=live to take real payments)") : "not configured");
 
 async function getPaypalAccessToken() {
@@ -853,7 +913,8 @@ if (PAYPAL_ENABLED) {
     try {
       const { lines, total } = priceCart(req.body && req.body.items);
       const customer = cleanCustomer(req.body && req.body.customer);
-      const usdTotal = Math.max(1, total * PAYPAL_JMD_USD_RATE).toFixed(2);
+      const fx = getJmdUsdRate();
+      const usdTotal = Math.max(1, total * fx.rate).toFixed(2);
       const orderId = newOrderId("PP");
 
       const accessToken = await getPaypalAccessToken();
@@ -891,7 +952,8 @@ if (PAYPAL_ENABLED) {
         createdAt: new Date().toISOString(),
         totalJMD: total,
         usdTotal,
-        jmdUsdRate: PAYPAL_JMD_USD_RATE,
+        jmdUsdRate: fx.rate,
+        jmdUsdRateSource: fx.source,
         paypalOrderId: order.id,
         items: lines,
         customer,
@@ -1082,7 +1144,8 @@ app.get("/api/payment-config", (req, res) => {
     lynkName: process.env.LYNK_MERCHANT_NAME || "Kandotech Computer Systems Services",
     payLaterEnabled: PAY_LATER_ENABLED,
     payLaterNote: process.env.PAY_LATER_NOTE || "",
-    paypalJmdUsdRate: PAYPAL_JMD_USD_RATE,
+    paypalJmdUsdRate: getJmdUsdRate().rate,
+    paypalRateSource: getJmdUsdRate().source,
   });
 });
 
@@ -1161,7 +1224,7 @@ const ORDERS_PAGE_HTML = `<!doctype html>
   .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
   .empty { text-align:center; padding:48px 0; }
 </style></head><body>
-<header><h1>Orders</h1>
+<header><div><h1>Orders</h1><div class="muted" id="fxLine"></div></div>
   <div class="row" style="gap:10px">
     <select id="filter">
       <option value="todo">To do (new &amp; paid)</option>
@@ -1265,6 +1328,12 @@ function load() {
   }).then(function (d) { if (d) { orders = d.orders || []; render(); } });
 }
 filterEl.onchange = render;
+fetch('/api/payment-config').then(function (r) { return r.json(); }).then(function (c) {
+  if (c.paypalJmdUsdRate) {
+    document.getElementById('fxLine').textContent = 'PayPal rate in use: J$' + (1 / c.paypalJmdUsdRate).toFixed(2) +
+      ' per US$1 (' + (c.paypalRateSource === 'auto' ? 'updates automatically' : 'set manually') + ')';
+  }
+}).catch(function () {});
 document.getElementById('reload').onclick = load;
 document.getElementById('testmail').onclick = function () {
   fetch('/api/admin/test-email', { method: 'POST' }).then(function (r) {
