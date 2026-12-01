@@ -729,10 +729,11 @@ function buildOrderEmails(order, event) {
   const contactText = [biz.phone, biz.email].filter(Boolean).join(" · ");
   const paidText = order.provider === "paypal"
     ? `Paid by PayPal (charged US$${order.paidUSD || order.usdTotal}, converted from ${total})`
-    : "Paid via Lynk";
+    : order.provider === "pay_later" ? "Paid in person" : "Paid via Lynk";
+  const whenText = c.fulfilment === "delivery" ? "when your order is delivered" : "when you collect it";
 
   let customer = null;
-  if (event === "paypal_paid" || event === "lynk_paid") {
+  if (event === "paypal_paid" || event === "lynk_paid" || event === "paylater_paid") {
     customer = {
       subject: `Receipt for your ${bizName} order ${order.id}`,
       text: `Thank you for your order, ${c.name}!\n\nOrder ${order.id}\n${itemsText}\nTotal: ${total}\n${paidText}\n${howText}\n\nWe'll be in touch about ${c.fulfilment === "delivery" ? "delivery" : "pickup"}.${contactText ? "\nQuestions? " + contactText : ""}\n\n${bizName}`,
@@ -741,6 +742,17 @@ function buildOrderEmails(order, event) {
          <p><strong>Order ${esc(order.id)}</strong></p>${itemsHtml}
          <p>${esc(paidText)}<br>${esc(howText)}</p>
          <p>We'll be in touch about ${c.fulfilment === "delivery" ? "delivery" : "pickup"}.${contactText ? "<br>Questions? " + esc(contactText) : ""}</p>`),
+    };
+  } else if (event === "paylater_created") {
+    const note = process.env.PAY_LATER_NOTE || "";
+    customer = {
+      subject: `We've received your ${bizName} order ${order.id}`,
+      text: `Thanks for your order, ${c.name}!\n\nOrder ${order.id}\n${itemsText}\nTotal: ${total}\n\nPayment: please pay ${total} ${whenText}.${note ? "\n" + note : ""}\nWe'll contact you to confirm availability and arrange a time.\n${howText}${contactText ? "\nQuestions? " + contactText : ""}\n\n${bizName}`,
+      html: emailLayout(bizName, "We've received your order",
+        `<p>Hi ${esc(c.name)}, thanks for your order.</p>
+         <p><strong>Order ${esc(order.id)}</strong></p>${itemsHtml}
+         <p><strong>Payment:</strong> please pay <strong>${esc(total)}</strong> ${esc(whenText)}.${note ? "<br>" + esc(note) : ""}</p>
+         <p>We'll contact you to confirm availability and arrange a time.<br>${esc(howText)}${contactText ? "<br>Questions? " + esc(contactText) : ""}</p>`),
     };
   } else if (event === "lynk_created") {
     const lynkId = process.env.LYNK_ID || "";
@@ -757,11 +769,11 @@ function buildOrderEmails(order, event) {
   }
 
   let admin = null;
-  if (event === "paypal_paid" || event === "lynk_created") {
+  if (event === "paypal_paid" || event === "lynk_created" || event === "paylater_created") {
     const siteUrl = process.env.SITE_URL ? `${process.env.SITE_URL.replace(/\/$/, "")}/admin/orders` : "";
-    const headline = event === "paypal_paid" ? "PAID via PayPal" : "NEW — awaiting Lynk payment";
+    const headline = event === "paypal_paid" ? "PAID via PayPal" : event === "paylater_created" ? "NEW — pay on pickup/delivery (not yet paid)" : "NEW — awaiting Lynk payment";
     admin = {
-      subject: `New order ${order.id} — ${total} (${order.provider === "paypal" ? "PayPal" : "Lynk"})`,
+      subject: `New order ${order.id} — ${total} (${order.provider === "paypal" ? "PayPal" : order.provider === "lynk" ? "Lynk" : "Pay on pickup/delivery"})`,
       text: `${headline}\n\nOrder ${order.id}\nCustomer: ${c.name}\nEmail: ${c.email}\nPhone: ${c.phone}\n${howText}${c.notes ? "\nNotes: " + c.notes : ""}\n\n${itemsText}\nTotal: ${total}${order.stockNote ? "\n\nSTOCK WARNING: " + order.stockNote : ""}${siteUrl ? "\n\nManage orders: " + siteUrl : ""}`,
       html: emailLayout(bizName, headline,
         `<p><strong>Order ${esc(order.id)}</strong></p>
@@ -972,11 +984,34 @@ if (PAYPAL_ENABLED) {
 // --------------------------------------------------------------------------
 const LYNK_ENABLED = !!process.env.LYNK_ID;
 
+// Orders that need no payment up front can be created by anyone, and each one
+// sends emails — so cap how many can be placed (overall and per email address)
+// to stop the form being used to flood your inbox or someone else's.
+const recentOrderTimes = [];
+const recentOrderByEmail = new Map();
+function allowNewOrder(email) {
+  const now = Date.now();
+  const hour = 60 * 60 * 1000;
+  while (recentOrderTimes.length && now - recentOrderTimes[0] > hour) recentOrderTimes.shift();
+  const key = String(email).toLowerCase();
+  const mine = (recentOrderByEmail.get(key) || []).filter((t) => now - t < hour);
+  if (recentOrderTimes.length >= 30 || mine.length >= 3) {
+    throw httpError(429, "We're getting a lot of orders right now. Please try again in a little while, or contact us to place your order.");
+  }
+  mine.push(now);
+  recentOrderByEmail.set(key, mine);
+  recentOrderTimes.push(now);
+  if (recentOrderByEmail.size > 1000) {
+    for (const [k, times] of recentOrderByEmail) if (!times.some((t) => now - t < hour)) recentOrderByEmail.delete(k);
+  }
+}
+
 app.post("/api/orders/lynk", (req, res) => {
   try {
     if (!LYNK_ENABLED) throw httpError(500, "Lynk is not configured on the server yet.");
     const { lines, total } = priceCart(req.body && req.body.items);
     const customer = cleanCustomer(req.body && req.body.customer);
+    allowNewOrder(customer.email);
     const orders = loadOrders();
     const order = {
       id: newOrderId("LYNK"),
@@ -997,6 +1032,43 @@ app.post("/api/orders/lynk", (req, res) => {
 });
 
 // --------------------------------------------------------------------------
+// Pay on pickup / delivery — the order is recorded as "not yet paid"; the
+// customer pays you in person. You mark it paid in /admin/orders (stock comes
+// off at that point, same as Lynk), and the customer then gets a receipt.
+// Turn it off with PAY_LATER_ENABLED=false. PAY_LATER_NOTE is optional extra
+// text shown to the customer (e.g. which payment methods you accept).
+// --------------------------------------------------------------------------
+const PAY_LATER_ENABLED = process.env.PAY_LATER_ENABLED !== "false";
+
+app.post("/api/orders/pay-later", (req, res) => {
+  try {
+    if (!PAY_LATER_ENABLED) throw httpError(404, "Pay on pickup/delivery isn't available.");
+    const { lines, total } = priceCart(req.body && req.body.items);
+    const customer = cleanCustomer(req.body && req.body.customer);
+    if (customer.fulfilment === "delivery" && !customer.address) {
+      throw httpError(400, "Please enter your delivery address.");
+    }
+    allowNewOrder(customer.email);
+    const orders = loadOrders();
+    const order = {
+      id: newOrderId("PL"),
+      provider: "pay_later",
+      createdAt: new Date().toISOString(),
+      status: "pending_pay_later",
+      totalJMD: total,
+      items: lines,
+      customer,
+    };
+    orders.unshift(order);
+    saveOrders(orders);
+    queueOrderEmail(order.id, "paylater_created");
+    res.json({ ok: true, orderId: order.id, total });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// --------------------------------------------------------------------------
 // public payment config — the checkout page uses this to decide which
 // payment tabs to show, and never needs secret keys itself
 // --------------------------------------------------------------------------
@@ -1008,13 +1080,16 @@ app.get("/api/payment-config", (req, res) => {
     lynkEnabled: LYNK_ENABLED,
     lynkId: LYNK_ENABLED ? process.env.LYNK_ID : null,
     lynkName: process.env.LYNK_MERCHANT_NAME || "Kandotech Computer Systems Services",
+    payLaterEnabled: PAY_LATER_ENABLED,
+    payLaterNote: process.env.PAY_LATER_NOTE || "",
+    paypalJmdUsdRate: PAYPAL_JMD_USD_RATE,
   });
 });
 
 // --------------------------------------------------------------------------
 // Orders for the admin: JSON API + a simple page at /admin/orders
 // --------------------------------------------------------------------------
-const ORDER_STATUSES = ["pending_lynk_confirmation", "paid", "fulfilled", "cancelled", "refunded", "payment_needs_review"];
+const ORDER_STATUSES = ["pending_lynk_confirmation", "pending_pay_later", "paid", "fulfilled", "cancelled", "refunded", "payment_needs_review"];
 
 app.get("/api/admin/orders", requireAdmin, (req, res) => {
   try {
@@ -1038,6 +1113,7 @@ app.post("/api/admin/orders/:id/status", requireAdmin, (req, res) => {
     applyStockForStatus(order);
     saveOrders(orders);
     if (status === "paid" && previous === "pending_lynk_confirmation") queueOrderEmail(order.id, "lynk_paid");
+    if (status === "paid" && previous === "pending_pay_later") queueOrderEmail(order.id, "paylater_paid");
     res.json({ ok: true, order });
   } catch (err) {
     sendError(res, err);
@@ -1077,7 +1153,7 @@ const ORDERS_PAGE_HTML = `<!doctype html>
   .id { font-weight:700; letter-spacing:.3px; }
   .badge { font-size:12px; padding:3px 10px; border-radius:99px; background:#252a45; }
   .badge.paid { background:#14532d; } .badge.fulfilled { background:#1e3a5f; }
-  .badge.pending_lynk_confirmation, .badge.payment_needs_review { background:#78350f; }
+  .badge.pending_lynk_confirmation, .badge.pending_pay_later, .badge.payment_needs_review { background:#78350f; }
   .muted { color:#9aa3c7; font-size:14px; }
   table { width:100%; border-collapse:collapse; margin:10px 0; font-size:14px; }
   td { padding:4px 0; border-bottom:1px solid #1d2140; } td:last-child { text-align:right; }
@@ -1118,7 +1194,7 @@ function el(tag, props, kids) {
 function jmd(n) { return 'J$' + Number(n).toLocaleString('en-JM', { maximumFractionDigits: 0 }); }
 function matches(o, f) {
   if (f === 'all') return true;
-  if (f === 'todo') return ['pending_lynk_confirmation', 'payment_needs_review', 'paid'].indexOf(o.status) !== -1;
+  if (f === 'todo') return ['pending_lynk_confirmation', 'pending_pay_later', 'payment_needs_review', 'paid'].indexOf(o.status) !== -1;
   if (f === 'abandoned') return o.status === 'pending_paypal';
   return o.status === f;
 }
@@ -1140,7 +1216,7 @@ function render() {
       el('span', { class: 'id', text: o.id }),
       el('span', { class: 'badge ' + o.status, text: o.status.replace(/_/g, ' ') })
     ]));
-    card.appendChild(el('div', { class: 'muted', text: new Date(o.createdAt).toLocaleString() + ' · ' + (o.provider === 'paypal' ? 'PayPal' : 'Lynk') }));
+    card.appendChild(el('div', { class: 'muted', text: new Date(o.createdAt).toLocaleString() + ' · ' + (o.provider === 'paypal' ? 'PayPal' : (o.provider === 'lynk' ? 'Lynk' : 'Pay on pickup/delivery')) }));
     card.appendChild(el('p', { text: [c.name, c.email, c.phone].filter(Boolean).join(' · ') }));
     var how = c.fulfilment === 'delivery' ? 'Delivery' + (c.address ? ': ' + c.address : '') : (c.fulfilment ? 'Pickup' : '');
     if (how) card.appendChild(el('div', { class: 'muted', text: how }));
@@ -1162,6 +1238,11 @@ function render() {
       var b = el('button', { class: 'primary', text: 'Confirm Lynk payment received' });
       b.onclick = function () { setStatus(o.id, 'paid'); };
       actions.appendChild(b);
+    }
+    if (o.status === 'pending_pay_later') {
+      var pl = el('button', { class: 'primary', text: 'Payment received — mark paid' });
+      pl.onclick = function () { setStatus(o.id, 'paid'); };
+      actions.appendChild(pl);
     }
     if (o.status === 'paid') {
       var f = el('button', { class: 'primary', text: 'Mark fulfilled' });
