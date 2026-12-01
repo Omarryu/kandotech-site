@@ -28,11 +28,11 @@
 <div class="page-hero">
   <div class="container">
     <h1>Checkout</h1>
-    <p>Review your order, add your details, then pay securely by card.</p>
+    <p>Review your order, add your details, then choose how you'd like to pay.</p>
     <div class="steps">
       <div class="step active"><b>1</b> Your details</div>
       <div class="step active"><b>2</b> Review order</div>
-      <div class="step"><b>3</b> Pay by card</div>
+      <div class="step"><b>3</b> Pay</div>
     </div>
   </div>
 </div>
@@ -85,6 +85,7 @@
         <button class="pay-tab active" data-method="card">Card</button>
         <button class="pay-tab" data-method="paypal">PayPal</button>
         <button class="pay-tab" data-method="lynk">Lynk</button>
+        <button class="pay-tab" data-method="later" id="laterTab">Pay on pickup</button>
       </div>
 
       <div class="pay-panel" data-method-panel="card">
@@ -92,7 +93,7 @@
       </div>
 
       <div class="pay-panel" data-method-panel="paypal" hidden>
-        <p style="font-size:.8rem; color:var(--text-dim); margin:14px 0 10px;">
+        <p id="paypalNote" style="font-size:.8rem; color:var(--text-dim); margin:14px 0 10px;">
           Charged in USD (converted from your JMD total) — PayPal doesn't support JMD checkout directly.
         </p>
         <div id="paypalButtonContainer"></div>
@@ -110,10 +111,20 @@
         <button class="btn btn-primary btn-block" id="lynkConfirmBtn">I've sent payment via Lynk</button>
       </div>
 
+      <div class="pay-panel" data-method-panel="later" hidden>
+        <div class="notice" style="margin-top:14px;">
+          <p style="margin:0 0 8px;"><strong>Pay <span id="laterAmount">J$0</span> <span id="laterWhen">when you collect your order</span>.</strong></p>
+          <p style="margin:0; font-size:.85rem; color:var(--text-dim);">
+            No payment is taken online. We'll contact you to confirm availability and arrange a time.
+          </p>
+          <p id="laterNote" style="margin:8px 0 0; font-size:.85rem; color:var(--text-dim);" hidden></p>
+        </div>
+        <button class="btn btn-primary btn-block" id="laterConfirmBtn" style="margin-top:14px;">Place order — pay on pickup</button>
+      </div>
       <p id="payStatus" style="font-size:.82rem; color:var(--text-dim); margin-top:12px;"></p>
 
       <div class="notice">
-        Payments are processed securely by Stripe. Card details never touch our server.
+        Card and PayPal payments are processed securely by PayPal (or Stripe, if enabled). Card details never touch our server.
       </div>
     </div>
   </div>
