@@ -2,7 +2,7 @@
    KANDOTECH — checkout page behavior
    ========================================================================== */
 
-let paymentConfig = { stripeEnabled: false, paypalEnabled: false, lynkEnabled: false };
+let paymentConfig = { stripeEnabled: false, paypalEnabled: false, lynkEnabled: false, payLaterEnabled: false };
 
 document.addEventListener("DOMContentLoaded", async () => {
   try{
@@ -17,6 +17,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   wireFulfilToggle();
   document.getElementById("payBtn").addEventListener("click", startCardPayment);
   document.getElementById("lynkConfirmBtn").addEventListener("click", confirmLynkPayment);
+  document.getElementById("laterConfirmBtn").addEventListener("click", confirmPayLaterOrder);
 
   await loadPaymentConfig();
   wirePayTabs();
@@ -49,12 +50,14 @@ function renderOrder(){
   document.getElementById("sumSubtotal").textContent = formatJMD(subtotal);
   document.getElementById("sumTotal").textContent = formatJMD(subtotal);
   document.getElementById("lynkAmount").textContent = formatJMD(subtotal);
+  document.getElementById("laterAmount").textContent = formatJMD(subtotal);
+  updatePaypalNote();
 }
 
 function wireFulfilToggle(){
   const select = document.getElementById("fulfil");
   const addressField = document.getElementById("addressField");
-  const toggle = () => { addressField.style.display = select.value === "delivery" ? "flex" : "none"; };
+  const toggle = () => { addressField.style.display = select.value === "delivery" ? "flex" : "none"; updateLaterLabels(); };
   select.addEventListener("change", toggle);
   toggle();
 }
@@ -97,11 +100,12 @@ async function loadPaymentConfig(){
     const enabled = method === "card" ? paymentConfig.stripeEnabled
       : method === "paypal" ? paymentConfig.paypalEnabled
       : method === "lynk" ? paymentConfig.lynkEnabled
+      : method === "later" ? paymentConfig.payLaterEnabled
       : false;
     tab.hidden = !enabled;
   });
 
-  const anyEnabled = paymentConfig.stripeEnabled || paymentConfig.paypalEnabled || paymentConfig.lynkEnabled;
+  const anyEnabled = paymentConfig.stripeEnabled || paymentConfig.paypalEnabled || paymentConfig.lynkEnabled || paymentConfig.payLaterEnabled;
   if(!anyEnabled){
     document.getElementById("payTabs").hidden = true;
     setStatus("No payment method is set up yet. See README.md to enable Stripe, PayPal, or Lynk.", "var(--amber)");
@@ -112,6 +116,11 @@ async function loadPaymentConfig(){
   // activate the first enabled tab
   const firstEnabled = [...document.querySelectorAll(".pay-tab")].find(t => !t.hidden);
   if(firstEnabled) selectPayTab(firstEnabled.dataset.method);
+
+  updatePaypalNote();
+  updateLaterLabels();
+  const laterNote = document.getElementById("laterNote");
+  if(paymentConfig.payLaterNote){ laterNote.textContent = paymentConfig.payLaterNote; laterNote.hidden = false; }
 
   if(paymentConfig.paypalEnabled) initPaypalButtons();
   if(paymentConfig.lynkEnabled){
@@ -245,5 +254,62 @@ async function confirmLynkPayment(){
     btn.textContent = "I've sent payment via Lynk";
     setStatus(err.message || "Couldn't record the order. Check your connection and try again.", "var(--danger)");
     console.error("Lynk order error:", err);
+  }
+}
+
+
+/* ---------- PayPal: tell the customer what they will actually be charged ---------- */
+function updatePaypalNote(){
+  const note = document.getElementById("paypalNote");
+  const rate = Number(paymentConfig.paypalJmdUsdRate);
+  const subtotal = Cart.subtotal();
+  if(!note || !rate || !subtotal) return;
+  const usd = Math.max(1, subtotal * rate).toFixed(2);
+  note.textContent =
+    `You'll be charged about US$${usd} (your ${formatJMD(subtotal)} total converted to US dollars). ` +
+    `PayPal may offer to show this in JMD at its own rate plus a conversion fee, so US dollars is usually cheaper. ` +
+    `Paying by card without a PayPal account? PayPal's card form asks for a US-style address, so if that doesn't fit, ` +
+    `use one of the other payment options above.`;
+}
+
+/* ---------- Pay on pickup / delivery ---------- */
+function updateLaterLabels(){
+  const delivery = document.getElementById("fulfil").value === "delivery";
+  document.getElementById("laterWhen").textContent = delivery ? "when your order is delivered" : "when you collect your order";
+  document.getElementById("laterConfirmBtn").textContent = delivery ? "Place order — pay on delivery" : "Place order — pay on pickup";
+  document.getElementById("laterTab").textContent = delivery ? "Pay on delivery" : "Pay on pickup";
+}
+
+async function confirmPayLaterOrder(){
+  const btn = document.getElementById("laterConfirmBtn");
+  const customer = getCustomerDetails();
+  if(!customer){
+    setStatus("Please fill in your name, email, and phone before placing your order.", "var(--danger)");
+    return;
+  }
+  if(customer.fulfilment === "delivery" && !customer.address){
+    setStatus("Please enter your delivery address.", "var(--danger)");
+    return;
+  }
+  if(Cart.lines().length === 0) return;
+
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Placing your order…";
+  try{
+    const res = await fetch("/api/orders/pay-later", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customer, items: cartItemsPayload() }),
+    });
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.error || "Could not place the order");
+    Cart.clear();
+    window.location.href = `order-received.html?order=${encodeURIComponent(data.orderId)}&amount=${encodeURIComponent(formatJMD(data.total))}&fulfil=${encodeURIComponent(customer.fulfilment)}`;
+  }catch(err){
+    btn.disabled = false;
+    btn.textContent = label;
+    setStatus(err.message || "Couldn't place the order. Check your connection and try again.", "var(--danger)");
+    console.error("Pay-later order error:", err);
   }
 }
